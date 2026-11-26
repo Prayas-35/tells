@@ -10,6 +10,7 @@ const CONTROL_PIXEL = [255, 102, 0, 255];
 const AUDIO_CONSTANT = 0.5;
 const WORKER_TIMEOUT_MS = 1800;
 const VOICES_WAIT_MS = 800;
+const DIAGNOSTIC_QUERY = "fingerprint-debug";
 
 export async function collectFingerprintStability() {
   const iframe = document.createElement("iframe");
@@ -38,6 +39,99 @@ export async function collectFingerprintStability() {
   } finally {
     iframe.remove();
   }
+}
+
+// Opt-in, local-only diagnostics for investigating a browser whose values differ by realm. Raw
+// readings never leave the page: the console receives only presence, length and SHA-256 summaries.
+// Run after the scored report has returned so these extra probes cannot affect its evidence.
+export function startFingerprintStabilityDiagnostics() {
+  if (new URLSearchParams(window.location.search).get(DIAGNOSTIC_QUERY) !== "1") return;
+  collectFingerprintStabilityDiagnostics().then((diagnostics) => {
+    window.__tellsFingerprintDiagnostics = diagnostics;
+    console.info("[Tells] Fingerprint diagnostics are ready.", diagnostics);
+    console.info("[Tells] Copy them with: copy(JSON.stringify(window.__tellsFingerprintDiagnostics, null, 2))");
+  }).catch((error) => {
+    console.warn("[Tells] Fingerprint diagnostics failed.", error);
+  });
+}
+
+export async function collectFingerprintStabilityDiagnostics() {
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.cssText = "position:absolute;width:1px;height:1px;left:-9999px;top:-9999px;border:0";
+  document.body.appendChild(iframe);
+  await sleep(0);
+  try {
+    const frame = iframe.contentWindow;
+    const voicesPromise = diagnosticVoiceTimeline(frame);
+    const canvasMain = await diagnosticSeries(() => canvasValue(window), expectedControl());
+    const canvasFrame = await diagnosticSeries(() => canvasValue(frame), expectedControl());
+    const canvasMainOffscreen = await diagnosticSeries(() => offscreenCanvasValue(), expectedControl());
+    const canvasWorker = await diagnosticSeries(async () => (await readInWorker())?.canvas ?? null, expectedControl());
+    const audioMain = await diagnosticSeries(() => audioValue(window));
+    const audioFrame = await diagnosticSeries(() => audioValue(frame));
+    const audioControlMain = await audioControl(window);
+    const audioControlFrame = await audioControl(frame);
+    const voices = await voicesPromise;
+
+    return {
+      capturedAt: new Date().toISOString(),
+      query: `${DIAGNOSTIC_QUERY}=1`,
+      privacy: "Raw fingerprint readings remain in this page. This object contains hashes, lengths, counts and comparisons only.",
+      canvas: {
+        mainHtml: canvasMain,
+        iframeHtml: canvasFrame,
+        mainOffscreen: canvasMainOffscreen,
+        workerOffscreen: canvasWorker,
+        mainIframeMatch: sameSingleValue(canvasMain, canvasFrame),
+        mainOffscreenWorkerMatch: sameSingleValue(canvasMainOffscreen, canvasWorker),
+        mainControlAltered: canvasMain.controlAltered,
+        iframeControlAltered: canvasFrame.controlAltered
+      },
+      audio: {
+        main: audioMain,
+        iframe: audioFrame,
+        mainIframeMatch: sameSingleValue(audioMain, audioFrame),
+        mainControl: await summarizeControl(audioControlMain),
+        iframeControl: await summarizeControl(audioControlFrame)
+      },
+      voices
+    };
+  } finally {
+    iframe.remove();
+  }
+}
+
+async function diagnosticSeries(read, expected = null) {
+  const values = [];
+  for (let i = 0; i < STABILITY_READS; i += 1) values.push(await safeRead(read));
+  const samples = await Promise.all(values.map(summarizeValue));
+  const hashes = samples.filter((sample) => sample.present).map((sample) => sample.sha256);
+  return {
+    reads: values.length,
+    present: hashes.length,
+    distinct: new Set(hashes).size,
+    samples,
+    controlAltered: expected == null ? null : values.some((value) => value != null && value !== expected)
+  };
+}
+
+async function summarizeValue(value) {
+  if (value == null) return { present: false, length: 0, sha256: null };
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return { present: true, length: value.length, sha256 };
+}
+
+function sameSingleValue(left, right) {
+  if (left.distinct !== 1 || right.distinct !== 1) return null;
+  return left.samples.find((sample) => sample.present)?.sha256 === right.samples.find((sample) => sample.present)?.sha256;
+}
+
+async function summarizeControl(control) {
+  if (!control) return { supported: false, altered: null, sample: await summarizeValue(null) };
+  return { supported: true, altered: control.altered, sample: await summarizeValue(control.value) };
 }
 
 // Sequential reads, so per-read noise shows up. A read that throws counts as failed (null).
@@ -113,6 +207,12 @@ function canvasValue(win) {
   return ctx ? paintControl(ctx, CONTROL_SIZE, CONTROL_FILL) : null;
 }
 
+function offscreenCanvasValue() {
+  if (typeof OffscreenCanvas === "undefined") return null;
+  const ctx = new OffscreenCanvas(CONTROL_SIZE, CONTROL_SIZE).getContext("2d", { willReadFrequently: true });
+  return ctx ? paintControl(ctx, CONTROL_SIZE, CONTROL_FILL) : null;
+}
+
 async function readInWorker() {
   if (!window.Worker) return null;
   const source = `
@@ -166,7 +266,7 @@ async function audioValue(win) {
 }
 
 // A constant signal renders to exactly AUDIO_CONSTANT in every frame. Anything else is added noise.
-async function audioControlAltered(win) {
+async function audioControl(win) {
   try {
     const Ctx = win.OfflineAudioContext || win.webkitOfflineAudioContext;
     if (!Ctx) return null;
@@ -177,10 +277,18 @@ async function audioControlAltered(win) {
     source.connect(context.destination);
     source.start(0);
     const buffer = await promiseWithTimeout(context.startRendering(), 2000, "Audio control timeout");
-    return Array.prototype.some.call(buffer.getChannelData(0), (value) => value !== AUDIO_CONSTANT);
+    const values = buffer.getChannelData(0);
+    return {
+      altered: Array.prototype.some.call(values, (value) => value !== AUDIO_CONSTANT),
+      value: Array.from(values, (value) => value.toFixed(8)).join(",")
+    };
   } catch (_) {
     return null;
   }
+}
+
+async function audioControlAltered(win) {
+  return (await audioControl(win))?.altered ?? null;
 }
 
 const FONT_LIST = [
@@ -220,4 +328,39 @@ async function voicesReady(win) {
 function voicesValue(win) {
   const voices = win.speechSynthesis?.getVoices?.() || [];
   return voices.map((voice) => `${voice.name}|${voice.lang}`).join(";");
+}
+
+async function diagnosticVoiceTimeline(frame) {
+  const started = performance.now();
+  const snapshots = [];
+  for (const atMs of [0, VOICES_WAIT_MS, 2000]) {
+    await sleep(Math.max(0, atMs - (performance.now() - started)));
+    snapshots.push(await diagnosticVoiceSnapshot(frame, atMs));
+  }
+  return snapshots;
+}
+
+async function diagnosticVoiceSnapshot(frame, atMs) {
+  const main = voiceParts(window);
+  const iframe = voiceParts(frame);
+  const mainOrdered = main.join(";");
+  const iframeOrdered = iframe.join(";");
+  const mainSorted = [...main].sort().join(";");
+  const iframeSorted = [...iframe].sort().join(";");
+  return {
+    atMs,
+    mainCount: main.length,
+    iframeCount: iframe.length,
+    orderedMatch: mainOrdered === iframeOrdered,
+    sortedMatch: mainSorted === iframeSorted,
+    mainOrdered: await summarizeValue(mainOrdered),
+    iframeOrdered: await summarizeValue(iframeOrdered),
+    mainSorted: await summarizeValue(mainSorted),
+    iframeSorted: await summarizeValue(iframeSorted)
+  };
+}
+
+function voiceParts(win) {
+  const voices = win.speechSynthesis?.getVoices?.() || [];
+  return voices.map((voice) => `${voice.name}|${voice.lang}`);
 }

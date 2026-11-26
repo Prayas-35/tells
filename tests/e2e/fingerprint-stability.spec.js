@@ -63,3 +63,20 @@ test("the same noise in every context is randomized_session", async ({ page }) =
   expect(body.client.fingerprints.stability.canvas).toMatchObject({ distinct: 1, workerMatch: null, iframeMatch: true, controlAltered: true, classification: "randomized_session" });
   expect(reasonIds(body)).not.toContain("fingerprint_context_inconsistent");
 });
+
+test("opt-in diagnostics stay local and expose only summarized readings", async ({ page }) => {
+  const response = page.waitForResponse((res) => res.request().method() === "POST" && res.url().endsWith("/api/report"));
+  await page.goto("/?fingerprint-debug=1");
+  const body = await response.then((result) => result.json());
+  await page.waitForFunction(() => window.__tellsFingerprintDiagnostics);
+  const diagnostics = await page.evaluate(() => window.__tellsFingerprintDiagnostics);
+
+  expect(body.client.fingerprints.stability.canvas).toMatchObject({ classification: "stable" });
+  expect(diagnostics.canvas.mainHtml).toMatchObject({ reads: 3, present: 3, distinct: 1, controlAltered: false });
+  expect(diagnostics.canvas.mainIframeMatch).toBe(true);
+  expect(diagnostics.audio.mainIframeMatch).toBe(true);
+  expect(diagnostics.voices).toHaveLength(3);
+  expect(diagnostics.voices.at(-1)).toMatchObject({ atMs: 2000, orderedMatch: true, sortedMatch: true });
+  expect(JSON.stringify(diagnostics)).not.toContain("255,102,0,255");
+  expect(JSON.stringify(body)).not.toContain("diagnostic");
+});

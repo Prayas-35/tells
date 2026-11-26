@@ -1,6 +1,6 @@
 import { collectAutomationSignals, collectBrowser } from "./collect-browser.js";
 import { collectFingerprints } from "./collect-fingerprints.js";
-import { collectFingerprintStability } from "./collect-stability.js";
+import { collectFingerprintStability, startFingerprintStabilityDiagnostics } from "./collect-stability.js";
 import { buildInteractionReport, INTERACTION_PHRASE } from "./collect-interaction.js";
 import { collectNetwork } from "./collect-network.js";
 import { collectSurfaceIndicators } from "./collect-surfaces.js";
@@ -61,6 +61,7 @@ export async function runChecks(state) {
     if (!isLatest()) return null;
     state.report = report;
     renderReport(state, report);
+    startFingerprintStabilityDiagnostics();
     renderCrowd(report);
     for (const id of ["#copyBtn", "#downloadBtn", "#copyRawBtn", "#downloadRawBtn"]) $(id).disabled = false;
     showInteractionStatus(state, "Interaction test complete. The verdict is shown above.");
